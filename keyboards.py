@@ -4,13 +4,19 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 
 import config
 
-# Native Telegram Bot API 9.4+ coloured button styles:
-#   "primary" -> Blue   (Main actions, menus, navigation)
-#   "success" -> Green  (Add Funds, Confirm, Approve, Verify)
-#   "danger"  -> Red    (Cancel, Reject, Ban, Close)
 PRIMARY = "primary"
 SUCCESS = "success"
 DANGER = "danger"
+
+NUM_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
+def fmt_price(usd_amount: float, currency: str, inr_rate: float, decimals: int = 2) -> str:
+    """Format a USD amount into USD ($) or INR (₹) for display."""
+    if currency == "INR":
+        val = usd_amount * inr_rate
+        return f"₹{val:,.{decimals}f}"
+    return f"${usd_amount:,.{decimals}f}"
 
 
 def btn(
@@ -20,10 +26,6 @@ def btn(
     copy_text: str | None = None,
     style: str | None = None,
 ) -> InlineKeyboardButton:
-    """
-    Build a Telegram Bot API 9.4+ coloured InlineKeyboardButton.
-    Gracefully falls back if an older aiogram version is installed.
-    """
     kwargs: dict[str, Any] = {"text": text}
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
@@ -44,10 +46,11 @@ def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------------- Main Menu (Mirrors ProSMM Panel Navigation) ----------------
+# ---------------- Main Menu ----------------
 
 
-def main_menu_kb(is_owner: bool = False) -> InlineKeyboardMarkup:
+def main_menu_kb(is_owner: bool = False, currency: str = "USD") -> InlineKeyboardMarkup:
+    cur_label = "💱 Currency: INR (₹)" if currency == "INR" else "💱 Currency: USD ($)"
     rows = [
         [btn("🛒 New Order • Telegram Services", callback_data="menu:categories", style=PRIMARY)],
         [
@@ -59,9 +62,10 @@ def main_menu_kb(is_owner: bool = False) -> InlineKeyboardMarkup:
             btn("👤 Account & Wallet", callback_data="menu:profile"),
         ],
         [
-            btn("🎫 Support Tickets", callback_data="menu:tickets", style=PRIMARY),
-            btn("💬 Direct Support", url=f"https://t.me/{config.SUPPORT_USERNAME}"),
+            btn(cur_label, callback_data="menu:toggle_currency", style=PRIMARY),
+            btn("🎫 Support Tickets", callback_data="menu:tickets"),
         ],
+        [btn("💬 Direct Support (@Spideyweba)", url=f"https://t.me/{config.SUPPORT_USERNAME}")],
     ]
     if is_owner:
         rows.append([btn("👑 Admin Control Panel", callback_data="admin:home", style=DANGER)])
@@ -72,6 +76,15 @@ def back_home_kb() -> InlineKeyboardMarkup:
     return kb([[btn("🏠 Main Menu", callback_data="menu:home", style=PRIMARY)]])
 
 
+def force_join_kb(channel_url: str, channel_label: str) -> InlineKeyboardMarkup:
+    return kb(
+        [
+            [btn(f"📢 Join {channel_label}", url=channel_url, style=PRIMARY)],
+            [btn("✅ I've Joined — Verify", callback_data="fsub:check", style=SUCCESS)],
+        ]
+    )
+
+
 # ---------------- Level 1: Telegram Sub-Menu Groups ----------------
 
 
@@ -80,11 +93,11 @@ def groups_kb(
     total_cats: int,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = [
-        [btn(f"📋 All Telegram Categories ({total_cats} Exact Panel Categories)", callback_data="grp:all:0", style=SUCCESS)]
+        [btn(f"📋 All Telegram Categories ({total_cats})", callback_data="grp:all:0", style=SUCCESS)]
     ]
     for key, label, cat_cnt, svc_cnt in groups:
         rows.append(
-            [btn(f"{label} • {cat_cnt} cats ({svc_cnt})", callback_data=f"grp:{key}:0", style=PRIMARY)]
+            [btn(f"{label} • {cat_cnt} ({svc_cnt})", callback_data=f"grp:{key}:0", style=PRIMARY)]
         )
     rows.append(
         [
@@ -95,7 +108,7 @@ def groups_kb(
     return kb(rows)
 
 
-# ---------------- Level 2: Exact ProSMM Panel Categories ----------------
+# ---------------- Level 2: Exact Panel Categories ----------------
 
 
 def exact_categories_kb(
@@ -109,13 +122,17 @@ def exact_categories_kb(
     total_pages = max(1, (len(categories) + per_page - 1) // per_page)
 
     rows: list[list[InlineKeyboardButton]] = []
-    for cat in chunk:
-        name = cat["name"]
-        short = name[:46] + ("…" if len(name) > 46 else "")
+    # 2 compact numbered buttons per row — full category names are shown clearly in the message above!
+    row: list[InlineKeyboardButton] = []
+    for idx, cat in enumerate(chunk):
+        num = NUM_EMOJIS[idx] if idx < len(NUM_EMOJIS) else f"{idx + 1}."
         cnt = len(cat["services"])
-        rows.append(
-            [btn(f"✈️ {short} ({cnt})", callback_data=f"ecat:{cat['idx']}:0", style=PRIMARY)]
-        )
+        row.append(btn(f"{num} Open ({cnt})", callback_data=f"ecat:{cat['idx']}:0", style=PRIMARY))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
 
     if total_pages > 1:
         nav: list[InlineKeyboardButton] = []
@@ -143,25 +160,35 @@ def services_page_kb(
     group: str,
     services: list[dict[str, Any]],
     markup: float,
+    currency: str = "USD",
+    inr_rate: float = 86.0,
     page: int = 0,
-    per_page: int = 7,
+    per_page: int = 6,
 ) -> InlineKeyboardMarkup:
     start = page * per_page
     chunk = services[start : start + per_page]
     total_pages = max(1, (len(services) + per_page - 1) // per_page)
 
     rows: list[list[InlineKeyboardButton]] = []
-    for svc in chunk:
-        user_rate = round(svc["rate"] * (1.0 + markup / 100.0), 3)
-        short_name = svc["name"][:34] + ("…" if len(svc["name"]) > 34 else "")
-        rows.append(
-            [
-                btn(
-                    f"#{svc['service']} • {short_name} (${user_rate}/1k)",
-                    callback_data=f"svc:{svc['service']}",
-                )
-            ]
+    # Put number + price + ID cleanly on each button so price is NEVER truncated on mobile!
+    # Full service names & limits are printed in full in the message body above.
+    row: list[InlineKeyboardButton] = []
+    for idx, svc in enumerate(chunk):
+        num = NUM_EMOJIS[idx] if idx < len(NUM_EMOJIS) else f"{idx + 1}."
+        user_rate_usd = round(svc["rate"] * (1.0 + markup / 100.0), 4)
+        price_str = fmt_price(user_rate_usd, currency, inr_rate, decimals=2 if currency == "INR" else 3)
+        row.append(
+            btn(
+                f"{num} {price_str}/1k • #{svc['service']}",
+                callback_data=f"svc:{svc['service']}",
+                style=PRIMARY,
+            )
         )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
 
     if total_pages > 1 and cat_idx >= 0:
         nav: list[InlineKeyboardButton] = []
@@ -175,7 +202,7 @@ def services_page_kb(
     back_cb = f"grp:{group}:0" if cat_idx >= 0 else "menu:categories"
     rows.append(
         [
-            btn("⬅️ Back to Categories", callback_data=back_cb, style=PRIMARY),
+            btn("⬅️ Categories", callback_data=back_cb, style=PRIMARY),
             btn("🏠 Home", callback_data="menu:home", style=DANGER),
         ]
     )
@@ -219,7 +246,7 @@ def confirm_order_kb() -> InlineKeyboardMarkup:
     )
 
 
-# ---------------- Deposit (USDT Binance Auto-Verify) ----------------
+# ---------------- Deposit (USDT Binance Only — Min $3.00) ----------------
 
 
 def deposit_network_kb() -> InlineKeyboardMarkup:
@@ -237,14 +264,19 @@ def deposit_network_kb() -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-def deposit_amount_kb(network: str) -> InlineKeyboardMarkup:
-    presets = [2, 5, 10, 25, 50, 100]
+def deposit_amount_kb(network: str, min_deposit: float = 3.0) -> InlineKeyboardMarkup:
+    presets = [a for a in [3, 5, 10, 25, 50, 100] if a >= min_deposit]
+    if not presets:
+        presets = [int(min_deposit), int(min_deposit * 2), int(min_deposit * 5)]
     rows = [
         [btn(f"${a} USDT", callback_data=f"dep:amt:{network}:{a}", style=SUCCESS) for a in presets[:3]],
-        [btn(f"${a} USDT", callback_data=f"dep:amt:{network}:{a}", style=SUCCESS) for a in presets[3:]],
-        [btn("✏️ Enter Custom Amount", callback_data=f"dep:custom:{network}", style=PRIMARY)],
-        [btn("⬅️ Back", callback_data="menu:deposit", style=DANGER)],
     ]
+    if len(presets) > 3:
+        rows.append(
+            [btn(f"${a} USDT", callback_data=f"dep:amt:{network}:{a}", style=SUCCESS) for a in presets[3:6]]
+        )
+    rows.append([btn("✏️ Enter Custom Amount (Min $3)", callback_data=f"dep:custom:{network}", style=PRIMARY)])
+    rows.append([btn("⬅️ Back", callback_data="menu:deposit", style=DANGER)])
     return kb(rows)
 
 
@@ -332,16 +364,31 @@ def admin_home_kb() -> InlineKeyboardMarkup:
 
 def admin_settings_kb(settings: dict[str, Any]) -> InlineKeyboardMarkup:
     auto_v = "ON ✅" if settings.get("auto_verify", True) else "OFF ❌"
+    fsub = "ON ✅" if settings.get("force_join_enabled", True) else "OFF ❌"
+    fch = settings.get("force_channel") or config.FORCE_JOIN_CHANNEL
     maint = "ON 🔴" if settings.get("maintenance", False) else "OFF 🟢"
-    return kb(
+    has_img = bool(settings.get("welcome_photo_id"))
+    inr_rate = float(settings.get("usd_to_inr", config.DEFAULT_USD_TO_INR))
+
+    rows = [
+        [btn(f"📈 Markup: {settings.get('markup_percent', 20)}%", callback_data="admin:set_markup", style=PRIMARY), btn(f"⚠️ Low Bal Alert: ${settings.get('low_balance_alert', 10.0):.0f}", callback_data="admin:set_lowbal", style=PRIMARY)],
         [
-            [btn(f"📈 Profit Markup: {settings.get('markup_percent', 20)}%", callback_data="admin:set_markup", style=PRIMARY)],
-            [btn(f"💵 Min Deposit: ${settings.get('min_deposit', 1.0)}", callback_data="admin:set_mindep", style=PRIMARY)],
+            btn(f"💵 Min Deposit: ${settings.get('min_deposit', 3.0):.2f}", callback_data="admin:set_mindep", style=PRIMARY),
+            btn(f"🇮🇳 1 USD = ₹{inr_rate:.2f}", callback_data="admin:set_inr_rate", style=PRIMARY),
+        ],
+        [btn("🖼 Set Welcome Image" + (" ✅" if has_img else ""), callback_data="admin:set_welcome_img", style=SUCCESS)],
+    ]
+    if has_img:
+        rows.append([btn("🗑 Remove Welcome Image", callback_data="admin:del_welcome_img", style=DANGER)])
+    rows.extend(
+        [
+            [btn(f"📢 Force Join ({fch}): {fsub}", callback_data="admin:toggle_fsub", style=PRIMARY)],
             [btn(f"🤖 Binance Auto-Verify: {auto_v}", callback_data="admin:toggle_autoverify", style=SUCCESS)],
             [btn(f"🛠 Maintenance Mode: {maint}", callback_data="admin:toggle_maint", style=DANGER)],
             [btn("⬅️ Back to Admin", callback_data="admin:home", style=PRIMARY)],
         ]
     )
+    return kb(rows)
 
 
 def admin_verify_payment_kb(payment_id: str) -> InlineKeyboardMarkup:
@@ -366,5 +413,16 @@ def admin_user_actions_kb(user_id: int, is_banned: bool) -> InlineKeyboardMarkup
             ],
             [btn(ban_label, callback_data=f"admin:ban:{user_id}", style=ban_style)],
             [btn("⬅️ Back to Admin", callback_data="admin:home", style=PRIMARY)],
+        ]
+    )
+
+
+def admin_refund_kb(order_id: int, refund_amount: float) -> InlineKeyboardMarkup:
+    return kb(
+        [
+            [
+                btn(f"✅ Refund ${refund_amount:.4f}", callback_data=f"admin:ref_ok:{order_id}:{refund_amount:.4f}", style=SUCCESS),
+                btn("❌ Dismiss", callback_data=f"admin:ref_no:{order_id}", style=DANGER),
+            ]
         ]
     )

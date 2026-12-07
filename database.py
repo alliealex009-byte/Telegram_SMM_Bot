@@ -41,13 +41,23 @@ class Database:
                 "$setOnInsert": {
                     "markup_percent": config.DEFAULT_MARKUP_PERCENT,
                     "min_deposit": config.DEFAULT_MIN_DEPOSIT,
+                    "usd_to_inr": config.DEFAULT_USD_TO_INR,
+                    "low_balance_alert": config.DEFAULT_LOW_BALANCE_ALERT,
+                    "welcome_photo_id": "",
                     "auto_verify": True,
                     "maintenance": False,
-                    "force_channel": "",
+                    "force_channel": config.FORCE_JOIN_CHANNEL,
+                    "force_join_enabled": bool(config.FORCE_JOIN_CHANNEL),
                 }
             },
             upsert=True,
         )
+        # Ensure existing deployments also enforce at least $3 min deposit
+        doc = await self.settings.find_one({"_id": "global"})
+        if doc and float(doc.get("min_deposit", 0)) < config.HARD_MIN_DEPOSIT_USD:
+            await self.settings.update_one(
+                {"_id": "global"}, {"$set": {"min_deposit": config.HARD_MIN_DEPOSIT_USD}}
+            )
 
     # ---------------- Settings ----------------
 
@@ -56,15 +66,25 @@ class Database:
         if not doc:
             await self.init_indexes()
             doc = await self.settings.find_one({"_id": "global"})
-        return doc or {
+        base = {
             "markup_percent": config.DEFAULT_MARKUP_PERCENT,
             "min_deposit": config.DEFAULT_MIN_DEPOSIT,
+            "usd_to_inr": config.DEFAULT_USD_TO_INR,
+            "low_balance_alert": config.DEFAULT_LOW_BALANCE_ALERT,
+            "welcome_photo_id": "",
             "auto_verify": True,
             "maintenance": False,
-            "force_channel": "",
+            "force_channel": config.FORCE_JOIN_CHANNEL,
+            "force_join_enabled": bool(config.FORCE_JOIN_CHANNEL),
         }
+        if doc:
+            base.update(doc)
+        base["min_deposit"] = max(config.HARD_MIN_DEPOSIT_USD, float(base.get("min_deposit", 3.0)))
+        return base
 
     async def update_setting(self, key: str, value: Any) -> None:
+        if key == "min_deposit":
+            value = max(config.HARD_MIN_DEPOSIT_USD, float(value))
         await self.settings.update_one(
             {"_id": "global"}, {"$set": {key: value}}, upsert=True
         )
@@ -92,12 +112,14 @@ class Database:
             )
             existing["username"] = username or ""
             existing["full_name"] = full_name
+            existing.setdefault("currency", "USD")
             return existing
 
         doc = {
             "user_id": user_id,
             "username": username or "",
             "full_name": full_name,
+            "currency": "USD",
             "balance": 0.0,
             "total_deposited": 0.0,
             "total_spent": 0.0,
@@ -112,7 +134,23 @@ class Database:
         return doc
 
     async def get_user(self, user_id: int) -> dict[str, Any] | None:
-        return await self.users.find_one({"user_id": user_id})
+        doc = await self.users.find_one({"user_id": user_id})
+        if doc:
+            doc.setdefault("currency", "USD")
+        return doc
+
+    async def get_user_currency(self, user_id: int) -> str:
+        doc = await self.users.find_one({"user_id": user_id}, {"currency": 1})
+        cur = (doc.get("currency") if doc else "USD") or "USD"
+        return "INR" if cur == "INR" else "USD"
+
+    async def toggle_user_currency(self, user_id: int) -> str:
+        cur = await self.get_user_currency(user_id)
+        new_cur = "INR" if cur == "USD" else "USD"
+        await self.users.update_one(
+            {"user_id": user_id}, {"$set": {"currency": new_cur}}, upsert=True
+        )
+        return new_cur
 
     async def find_user(self, query: str) -> dict[str, Any] | None:
         q = query.strip().lstrip("@")

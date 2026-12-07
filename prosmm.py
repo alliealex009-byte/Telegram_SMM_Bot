@@ -1,3 +1,4 @@
+import html
 import logging
 import time
 from typing import Any
@@ -6,9 +7,9 @@ import aiohttp
 
 import config
 
-logger = logging.getLogger("smm_bot.prosmm")
+logger = logging.getLogger("smm_bot.provider")
 
-# High-level Telegram groups (Level 1) -> Exact ProSMM Categories (Level 2) -> Services (Level 3)
+# High-level Telegram groups (Level 1) -> Exact Panel Categories (Level 2) -> Services (Level 3)
 TG_GROUPS: list[tuple[str, str]] = [
     ("members", "👥 Members & Subscribers"),
     ("premium", "⭐ Premium, Boosts & Stars"),
@@ -20,9 +21,9 @@ TG_GROUPS: list[tuple[str, str]] = [
 
 
 def is_telegram_service(svc: dict[str, Any]) -> bool:
-    """Strictly include only Telegram services from ProSMM (handles 'Telegram' and 'TG ')."""
-    cat = str(svc.get("category", "")).strip().lower()
-    name = str(svc.get("name", "")).strip().lower()
+    """Strictly include only Telegram services."""
+    cat = html.unescape(str(svc.get("category", ""))).strip().lower()
+    name = html.unescape(str(svc.get("name", ""))).strip().lower()
     combined = f"{cat} {name}"
     return (
         "telegram" in combined
@@ -33,7 +34,7 @@ def is_telegram_service(svc: dict[str, Any]) -> bool:
 
 
 def classify_category_group(category_name: str) -> str:
-    """Assign an exact ProSMM Telegram category string into a Level-1 sub-menu group."""
+    """Assign an exact Telegram category string into a Level-1 sub-menu group."""
     t = category_name.lower()
     if any(k in t for k in ("bot start", "bot subscription", "referral")):
         return "bots"
@@ -51,7 +52,7 @@ def classify_category_group(category_name: str) -> str:
 
 
 class ProSMMClient:
-    """Async client for ProSMM.io API v2 (https://prosmm.io/api/v2)."""
+    """Async SMM API v2 client."""
 
     def __init__(self, api_key: str | None = None, api_url: str | None = None):
         self.api_key = api_key or config.PROSMM_API_KEY
@@ -59,8 +60,6 @@ class ProSMMClient:
         self._session: aiohttp.ClientSession | None = None
         self._services_cache: list[dict[str, Any]] = []
         self._services_by_id: dict[int, dict[str, Any]] = {}
-        # Preserves exact ProSMM category order from the API!
-        # Each item: {"idx": int, "name": str, "group": str, "services": list[dict]}
         self._exact_categories: list[dict[str, Any]] = []
         self._cat_by_idx: dict[int, dict[str, Any]] = {}
         self._cache_ts: float = 0.0
@@ -77,7 +76,7 @@ class ProSMMClient:
 
     async def _post(self, payload: dict[str, Any]) -> Any:
         if not self.api_key:
-            return {"error": "PROSMM_API_KEY is not configured in .env"}
+            return {"error": "API key is not configured in .env"}
         data = {"key": self.api_key, **payload}
         session = await self._get_session()
         try:
@@ -85,7 +84,7 @@ class ProSMMClient:
                 resp.raise_for_status()
                 return await resp.json(content_type=None)
         except Exception as exc:
-            logger.error("ProSMM API error (%s): %s", payload.get("action"), exc)
+            logger.error("SMM API error (%s): %s", payload.get("action"), exc)
             return {"error": str(exc)}
 
     async def get_balance(self) -> dict[str, Any]:
@@ -102,7 +101,9 @@ class ProSMMClient:
                 continue
             try:
                 sid = int(item["service"])
-                cat_name = str(item.get("category", "Telegram")).strip()
+                # Unescape HTML entities like &amp; so names display cleanly
+                cat_name = html.unescape(str(item.get("category", "Telegram"))).strip()
+                svc_name = html.unescape(str(item.get("name", f"Service #{sid}"))).strip()
                 if cat_name not in cat_map:
                     cat_idx = len(exact_cats)
                     entry = {
@@ -117,8 +118,8 @@ class ProSMMClient:
                 cat_entry = cat_map[cat_name]
                 svc = {
                     "service": sid,
-                    "name": str(item.get("name", f"Service #{sid}")).strip(),
-                    "type": str(item.get("type", "Default")),
+                    "name": svc_name,
+                    "type": html.unescape(str(item.get("type", "Default"))).strip(),
                     "category": cat_name,
                     "cat_idx": cat_entry["idx"],
                     "group": cat_entry["group"],
@@ -151,13 +152,13 @@ class ProSMMClient:
 
         raw = await self._post({"action": "services"})
         if not isinstance(raw, list):
-            logger.warning("ProSMM services returned non-list: %s", raw)
+            logger.warning("SMM services returned non-list: %s", raw)
             return self._services_cache
 
         tg_only = self._build_cache(raw)
         self._cache_ts = now
         logger.info(
-            "Loaded %d Telegram-only services across %d exact ProSMM categories.",
+            "Loaded %d Telegram-only services across %d categories.",
             len(tg_only),
             len(self._exact_categories),
         )
@@ -169,7 +170,6 @@ class ProSMMClient:
         return self._services_by_id.get(service_id)
 
     async def get_groups_with_counts(self) -> list[tuple[str, str, int, int]]:
-        """Returns list of (group_key, label, category_count, service_count)."""
         await self.get_telegram_services()
         cat_counts: dict[str, int] = {}
         svc_counts: dict[str, int] = {}
